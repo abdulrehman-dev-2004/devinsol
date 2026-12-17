@@ -3,6 +3,7 @@ import Link from "next/link";
 import "./globals.css";
 
 export const metadata: Metadata = {
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || "https://devinsol.vercel.app"),
   title: "Devinsol Blog",
   description: "Articles and insights powered by AutoGeneratic Blog Automation.",
 };

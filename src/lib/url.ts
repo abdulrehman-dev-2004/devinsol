@@ -28,7 +28,7 @@ export function getBaseUrl(request?: Request): string {
     return normalized.replace(/\/+$/, "");
   }
 
-  return "http://localhost:3000";
+  return "https://devinsol.vercel.app";
 }
 
 export function buildPostUrl(baseUrl: string, slug: string, status: string): string {
