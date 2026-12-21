@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
-import { verifyAgToken } from "@/lib/auth";
+import { agAuthErrorResponse, authenticateAgRequest } from "@/lib/ag-auth";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  const unauthorized = verifyAgToken(request);
-  if (unauthorized) return unauthorized;
+  const auth = await authenticateAgRequest(request, ["blog:read", "blog:publish"]);
+  if (!auth.ok) return agAuthErrorResponse(auth.status, auth.error);
 
   return NextResponse.json(
     {

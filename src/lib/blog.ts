@@ -55,6 +55,18 @@ export function slugify(text: string): string {
   return cleaned || "post";
 }
 
+function isUniqueViolation(err: unknown): boolean {
+  if (typeof err !== "object" || err === null || !("code" in err)) return false;
+  return (err as { code?: unknown }).code === "23505";
+}
+
+export class InvalidCursorError extends Error {
+  constructor() {
+    super("Invalid cursor");
+    this.name = "InvalidCursorError";
+  }
+}
+
 function isSafeHttpUrl(value: unknown): value is string {
   if (typeof value !== "string" || !value.trim()) return false;
   try {
@@ -147,7 +159,10 @@ export function validateCreatePostPayload(body: unknown): { ok: true; data: Crea
     seo = {
       title: typeof seoObj.title === "string" ? seoObj.title.trim() : undefined,
       description: typeof seoObj.description === "string" ? seoObj.description.trim() : undefined,
-      focusKeywords: kwRes.value,
+      focusKeywords:
+        seoObj.focusKeywords === undefined || seoObj.focusKeywords === null
+          ? undefined
+          : kwRes.value,
     };
   }
 
@@ -161,13 +176,102 @@ export function validateCreatePostPayload(body: unknown): { ok: true; data: Crea
       slug: typeof obj.slug === "string" && obj.slug.trim() ? obj.slug.trim() : undefined,
       excerpt: typeof obj.excerpt === "string" ? obj.excerpt.trim() : undefined,
       featuredImage,
-      categories: categoriesRes.value,
-      subcategories: subcategoriesRes.value,
-      tags: tagsRes.value,
+      categories: obj.categories === undefined || obj.categories === null ? undefined : categoriesRes.value,
+      subcategories: obj.subcategories === undefined || obj.subcategories === null ? undefined : subcategoriesRes.value,
+      tags: obj.tags === undefined || obj.tags === null ? undefined : tagsRes.value,
       author: typeof obj.author === "string" ? obj.author.trim() : undefined,
       seo,
     },
   };
+}
+
+type Sql = ReturnType<typeof getSql>;
+
+async function updateExistingAgPost(
+  sql: Sql,
+  current: AgBlogPostRow,
+  input: CreatePostInput,
+  sanitizedHtml: string,
+  dbStatus: "published" | "draft",
+  warnings: string[]
+): Promise<{ row: AgBlogPostRow; created: false; warnings: string[] }> {
+  let nextSlug = current.slug;
+  if (input.slug) {
+    const requestedSlug = slugify(input.slug);
+    if (requestedSlug !== current.slug) {
+      const slugOwner = (await sql`
+        SELECT id FROM ag_blog_posts WHERE slug = ${requestedSlug} AND id <> ${current.id} LIMIT 1
+      `) as { id: string }[];
+      if (slugOwner.length > 0) {
+        warnings.push(
+          `Slug "${requestedSlug}" is already in use; kept existing slug "${current.slug}".`
+        );
+      } else {
+        nextSlug = requestedSlug;
+      }
+    }
+  }
+
+  let nextFeaturedImageUrl = current.featured_image_url;
+  let nextFeaturedImageAlt = current.featured_image_alt;
+  if (input.featuredImage !== undefined) {
+    nextFeaturedImageAlt = input.featuredImage.alt ?? null;
+    nextFeaturedImageUrl = null;
+    if (input.featuredImage.url) {
+      if (isSafeHttpUrl(input.featuredImage.url)) {
+        nextFeaturedImageUrl = input.featuredImage.url;
+      } else {
+        warnings.push("featuredImage.url was ignored because it is not a valid http/https URL.");
+      }
+    }
+  }
+
+  const excerpt = input.excerpt !== undefined ? input.excerpt : current.excerpt;
+  const categories = input.categories !== undefined ? input.categories : current.categories;
+  const subcategories = input.subcategories !== undefined ? input.subcategories : current.subcategories;
+  const tags = input.tags !== undefined ? input.tags : current.tags;
+  const author = input.author !== undefined ? input.author : current.author;
+  const seoTitle = input.seo?.title !== undefined ? input.seo.title : current.seo_title;
+  const seoDescription =
+    input.seo?.description !== undefined ? input.seo.description : current.seo_description;
+  const seoKeywords =
+    input.seo?.focusKeywords !== undefined ? input.seo.focusKeywords : current.seo_keywords;
+
+  const publishedAt =
+    dbStatus === "published" ? current.published_at ?? new Date().toISOString() : null;
+
+  const runUpdate = async (slug: string) =>
+    (await sql`
+      UPDATE ag_blog_posts SET
+        title = ${input.title},
+        slug = ${slug},
+        content_html = ${sanitizedHtml},
+        excerpt = ${excerpt},
+        featured_image_url = ${nextFeaturedImageUrl},
+        featured_image_alt = ${nextFeaturedImageAlt},
+        categories = ${JSON.stringify(categories ?? [])}::jsonb,
+        subcategories = ${JSON.stringify(subcategories ?? [])}::jsonb,
+        tags = ${JSON.stringify(tags ?? [])}::jsonb,
+        author = ${author},
+        seo_title = ${seoTitle},
+        seo_description = ${seoDescription},
+        seo_keywords = ${JSON.stringify(seoKeywords ?? [])}::jsonb,
+        status = ${dbStatus},
+        published_at = ${publishedAt},
+        updated_at = NOW()
+      WHERE id = ${current.id}
+      RETURNING *
+    `) as AgBlogPostRow[];
+
+  try {
+    const updated = await runUpdate(nextSlug);
+    return { row: updated[0], created: false, warnings };
+  } catch (err) {
+    if (!isUniqueViolation(err) || nextSlug === current.slug) throw err;
+    warnings.push(`Slug "${nextSlug}" is already in use; kept existing slug "${current.slug}".`);
+    const updated = await runUpdate(current.slug);
+    return { row: updated[0], created: false, warnings };
+  }
 }
 
 export async function createOrGetAgPost(
@@ -176,90 +280,103 @@ export async function createOrGetAgPost(
   const sql = getSql();
   const warnings: string[] = [];
 
+  const sanitizedHtml = sanitizeBlogHtml(input.content);
+  const dbStatus: "published" | "draft" = input.status === "publish" ? "published" : "draft";
+
   const existing = (await sql`
     SELECT * FROM ag_blog_posts WHERE external_id = ${input.externalId} LIMIT 1
   `) as AgBlogPostRow[];
 
   if (existing.length > 0) {
-    return { row: existing[0], created: false, warnings };
+    return updateExistingAgPost(sql, existing[0], input, sanitizedHtml, dbStatus, warnings);
   }
-
-  const id = crypto.randomUUID();
-  const baseSlug = slugify(input.slug || input.title);
-  let slug = baseSlug;
-
-  const slugCheck = (await sql`
-    SELECT id FROM ag_blog_posts WHERE slug = ${slug} LIMIT 1
-  `) as { id: string }[];
-  if (slugCheck.length > 0) {
-    const suffix = crypto.createHash("sha256").update(input.externalId).digest("hex").slice(0, 6);
-    slug = `${baseSlug}-${suffix}`;
-    warnings.push(`Slug "${baseSlug}" already existed; assigned "${slug}".`);
-  }
-
-  const sanitizedHtml = sanitizeBlogHtml(input.content);
 
   let featuredImageUrl: string | null = null;
   if (input.featuredImage?.url) {
     if (isSafeHttpUrl(input.featuredImage.url)) {
-      featuredImageUrl = input.featuredImage.url;
+      featuredImageUrl = input.featuredImage.url.trim();
     } else {
       warnings.push("featuredImage.url was ignored because it is not a valid http/https URL.");
     }
   }
 
-  const dbStatus: "published" | "draft" = input.status === "publish" ? "published" : "draft";
+  const baseSlug = slugify(input.slug || input.title);
+  const slugSuffix = crypto.createHash("sha256").update(input.externalId).digest("hex").slice(0, 6);
+  const slugCandidates = [
+    baseSlug,
+    `${baseSlug}-${slugSuffix}`,
+    `${baseSlug}-${slugSuffix}-${crypto.randomUUID().slice(0, 8)}`,
+  ];
+
+  const id = crypto.randomUUID();
   const publishedAt = dbStatus === "published" ? new Date().toISOString() : null;
 
-  const inserted = (await sql`
-    INSERT INTO ag_blog_posts (
-      id,
-      external_id,
-      title,
-      slug,
-      content_html,
-      excerpt,
-      featured_image_url,
-      featured_image_alt,
-      categories,
-      subcategories,
-      tags,
-      author,
-      seo_title,
-      seo_description,
-      seo_keywords,
-      status,
-      published_at
-    ) VALUES (
-      ${id},
-      ${input.externalId},
-      ${input.title},
-      ${slug},
-      ${sanitizedHtml},
-      ${input.excerpt ?? null},
-      ${featuredImageUrl},
-      ${input.featuredImage?.alt ?? null},
-      ${JSON.stringify(input.categories ?? [])}::jsonb,
-      ${JSON.stringify(input.subcategories ?? [])}::jsonb,
-      ${JSON.stringify(input.tags ?? [])}::jsonb,
-      ${input.author ?? null},
-      ${input.seo?.title ?? null},
-      ${input.seo?.description ?? null},
-      ${JSON.stringify(input.seo?.focusKeywords ?? [])}::jsonb,
-      ${dbStatus},
-      ${publishedAt}
-    )
-    ON CONFLICT (external_id) DO NOTHING
-    RETURNING *
-  `) as AgBlogPostRow[];
+  for (let attempt = 0; attempt < slugCandidates.length; attempt += 1) {
+    const slug = slugCandidates[attempt];
+    try {
+      const inserted = (await sql`
+        INSERT INTO ag_blog_posts (
+          id,
+          external_id,
+          title,
+          slug,
+          content_html,
+          excerpt,
+          featured_image_url,
+          featured_image_alt,
+          categories,
+          subcategories,
+          tags,
+          author,
+          seo_title,
+          seo_description,
+          seo_keywords,
+          status,
+          published_at
+        ) VALUES (
+          ${id},
+          ${input.externalId},
+          ${input.title},
+          ${slug},
+          ${sanitizedHtml},
+          ${input.excerpt ?? null},
+          ${featuredImageUrl},
+          ${input.featuredImage?.alt ?? null},
+          ${JSON.stringify(input.categories ?? [])}::jsonb,
+          ${JSON.stringify(input.subcategories ?? [])}::jsonb,
+          ${JSON.stringify(input.tags ?? [])}::jsonb,
+          ${input.author ?? null},
+          ${input.seo?.title ?? null},
+          ${input.seo?.description ?? null},
+          ${JSON.stringify(input.seo?.focusKeywords ?? [])}::jsonb,
+          ${dbStatus},
+          ${publishedAt}
+        )
+        ON CONFLICT (external_id) DO NOTHING
+        RETURNING *
+      `) as AgBlogPostRow[];
 
-  if (inserted.length > 0) {
-    return { row: inserted[0], created: true, warnings };
+      if (inserted.length > 0) {
+        if (slug !== baseSlug) {
+          warnings.push(`Slug "${baseSlug}" already existed; assigned "${slug}".`);
+        }
+        return { row: inserted[0], created: true, warnings };
+      }
+      break;
+    } catch (err) {
+      if (!isUniqueViolation(err) || attempt === slugCandidates.length - 1) {
+        throw err;
+      }
+    }
   }
 
   const raceExisting = (await sql`
     SELECT * FROM ag_blog_posts WHERE external_id = ${input.externalId} LIMIT 1
   `) as AgBlogPostRow[];
+
+  if (raceExisting.length === 0) {
+    throw new Error("Failed to create or locate blog post");
+  }
 
   return { row: raceExisting[0], created: false, warnings };
 }
@@ -281,7 +398,9 @@ export function decodeCursor(cursor: string): CursorPayload | null {
       parsed &&
       typeof parsed === "object" &&
       typeof (parsed as CursorPayload).ts === "string" &&
-      typeof (parsed as CursorPayload).id === "string"
+      !Number.isNaN(Date.parse((parsed as CursorPayload).ts)) &&
+      typeof (parsed as CursorPayload).id === "string" &&
+      (parsed as CursorPayload).id.length > 0
     ) {
       return parsed as CursorPayload;
     }
@@ -300,6 +419,9 @@ export async function listAgPosts(limit: number, cursor?: string | null): Promis
   const fetchLimit = clampedLimit + 1;
 
   const decoded = cursor ? decodeCursor(cursor) : null;
+  if (cursor && !decoded) {
+    throw new InvalidCursorError();
+  }
 
   const rows = decoded
     ? ((await sql`
